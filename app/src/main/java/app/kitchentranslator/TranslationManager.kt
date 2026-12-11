@@ -32,7 +32,8 @@ class TranslationManager {
         val downloaded = RemoteModelManager.getInstance()
             .getDownloadedModels(TranslateRemoteModel::class.java).await()
             .map { it.language }.toSet()
-        return TranslateLanguage.SPANISH in downloaded && TranslateLanguage.ENGLISH in downloaded
+        // English is built into ML Kit; only the Spanish pack needs downloading.
+        return TranslateLanguage.SPANISH in downloaded
     }
 
     suspend fun download() {

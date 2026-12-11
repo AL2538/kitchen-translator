@@ -158,7 +158,7 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
     }
 
     private fun handleError(error: Int) {
-        if (!wanted) return
+        if (!wanted || paused) return
         when (error) {
             SpeechRecognizer.ERROR_NO_MATCH,
             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
