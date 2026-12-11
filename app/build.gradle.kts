@@ -22,8 +22,8 @@ android {
         versionCode = buildNumber
         versionName = "1.0.$buildNumber"
         ndk {
-            // Pixel phones are arm64; x86_64 is only for the Android Studio emulator.
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // Pixel phones are arm64. Add "x86_64" here to run in the Android Studio emulator.
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
