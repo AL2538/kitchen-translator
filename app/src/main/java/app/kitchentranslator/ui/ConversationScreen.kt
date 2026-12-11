@@ -22,6 +22,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -72,6 +73,18 @@ fun ConversationScreen(vm: MainViewModel, onToggle: (Lang) -> Unit, modifier: Mo
             )
             Text("🔊", fontSize = 16.sp)
             Switch(checked = vm.autoSpeak, onCheckedChange = vm::updateAutoSpeak, modifier = Modifier.padding(start = 4.dp))
+        }
+
+        if (vm.listeningLang != null) {
+            // Mic level meter: if the bar barely moves while someone talks, they're too quiet/far.
+            LinearProgressIndicator(
+                progress = { vm.micLevel },
+                color = if (vm.micLevel > 0.85f) StopColor else MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .height(6.dp),
+            )
         }
 
         // Conversation

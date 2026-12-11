@@ -2,6 +2,10 @@ package app.kitchentranslator.speech
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFormat
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -12,6 +16,8 @@ import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import app.kitchentranslator.Lang
+import app.kitchentranslator.audio.MicCapture
+import app.kitchentranslator.audio.MicSettings
 
 /**
  * Uses the phone's own speech recogniser. On a Pixel this is Google's on-device model
@@ -23,6 +29,19 @@ import app.kitchentranslator.Lang
  * recogniser ever ends the session anyway, it is restarted immediately.
  */
 class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
+
+    override var mic = MicSettings()
+
+    // "Enhanced" mode: the app records the mic itself (noise reduction, rumble filter, auto gain)
+    // and streams the cleaned audio into the recogniser through a pipe (Android 13+).
+    private var capture: MicCapture? = null
+    @Volatile private var sinkFd: ParcelFileDescriptor? = null
+    private var readFd: ParcelFileDescriptor? = null
+    private var enhancedActive = false
+    private var enhancedUnsupported = false
+    private var enhancedFailures = 0
+    private var heardSomething = false
+    private val frameBytes = ByteArray(4096)
 
     private val main = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
@@ -54,7 +73,64 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
             return
         }
         recreate()
+        heardSomething = false
+        enhancedActive = mic.enhanced && Build.VERSION.SDK_INT >= 33 && !enhancedUnsupported
+        if (enhancedActive && !startCapture()) {
+            enhancedActive = false
+            listener.onStatus("Couldn't open the mic for processing — using the normal mic.")
+        }
         begin()
+    }
+
+    private fun startCapture(): Boolean {
+        val cap = MicCapture(
+            mic,
+            onFrame = { buf, n -> writeFrame(buf, n) },
+            onLevel = { level -> main.post { listener?.onLevel(level) } },
+        )
+        if (!cap.start()) return false
+        capture = cap
+        return true
+    }
+
+    /** Capture thread: push one processed frame into the recogniser's pipe (dropped if the pipe is full). */
+    private fun writeFrame(buf: ShortArray, n: Int) {
+        val fd = sinkFd ?: return
+        val len = n * 2
+        for (i in 0 until n) {
+            val v = buf[i].toInt()
+            frameBytes[2 * i] = (v and 0xff).toByte()
+            frameBytes[2 * i + 1] = ((v shr 8) and 0xff).toByte()
+        }
+        try {
+            Os.write(fd.fileDescriptor, frameBytes, 0, len)
+        } catch (_: Exception) {
+            // EAGAIN (recogniser not reading yet) or EPIPE (session ended): drop the frame.
+        }
+    }
+
+    private fun openPipe(): ParcelFileDescriptor {
+        closePipe()
+        val (r, w) = ParcelFileDescriptor.createPipe()
+        runCatching { Os.fcntlInt(w.fileDescriptor, OsConstants.F_SETFL, OsConstants.O_NONBLOCK) }
+        readFd = r
+        sinkFd = w
+        return r
+    }
+
+    private fun closePipe() {
+        val w = sinkFd
+        sinkFd = null
+        runCatching { w?.close() }
+        runCatching { readFd?.close() }
+        readFd = null
+    }
+
+    private fun stopCapture() {
+        closePipe()
+        capture?.stop()
+        capture = null
+        listener?.onLevel(0f)
     }
 
     override fun stop() {
@@ -62,15 +138,18 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
         main.removeCallbacksAndMessages(null)
         flushPartial()
         recognizer?.cancel()
+        stopCapture()
     }
 
     override fun setPaused(paused: Boolean) {
         if (this.paused == paused) return
         this.paused = paused
         main.removeCallbacksAndMessages(null)
+        capture?.paused = paused
         if (paused) {
             flushPartial()
             recognizer?.cancel()
+            closePipe()
         } else if (wanted) {
             begin()
         }
@@ -79,6 +158,7 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
     override fun release() {
         wanted = false
         main.removeCallbacksAndMessages(null)
+        stopCapture()
         recognizer?.destroy()
         recognizer = null
         listener = null
@@ -95,7 +175,8 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
             it.setRecognitionListener(callbacks)
             recognizer = it
         }
-        r.startListening(buildIntent(lang, continuous = true))
+        val audio = if (enhancedActive) openPipe() else null
+        r.startListening(buildIntent(lang, continuous = true, audio = audio))
     }
 
     private fun restartSoon(delayMs: Long = 0) {
@@ -124,7 +205,9 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
             errorStreak = 0
         }
 
-        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onRmsChanged(rmsdB: Float) {
+            if (!enhancedActive) listener?.onLevel(((rmsdB + 2f) / 12f).coerceIn(0f, 1f))
+        }
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEndOfSpeech() {}
         override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -132,6 +215,8 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
         override fun onPartialResults(partialResults: Bundle?) {
             val t = partialResults.firstText()
             if (t.isNotBlank()) {
+                heardSomething = true
+                enhancedFailures = 0
                 lastPartial = t
                 listener?.onPartial(t)
             }
@@ -144,6 +229,7 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
 
         override fun onSegmentResults(segmentResults: Bundle) {
             errorStreak = 0
+            heardSomething = true
             deliverFinal(segmentResults)
         }
 
@@ -191,6 +277,17 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
                 }
                 return
             }
+        }
+
+        // If the recogniser rejects our processed audio stream, fall back to its own mic.
+        if (enhancedActive && !heardSomething && ++enhancedFailures >= 2) {
+            enhancedActive = false
+            enhancedUnsupported = true
+            stopCapture()
+            listener?.onStatus("Mic processing isn't supported by this speech engine — using the normal mic.")
+            recreate()
+            restartSoon(150)
+            return
         }
 
         // Anything else: recover by recreating the recogniser, with a short back-off.
@@ -262,7 +359,7 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
     private fun matches(tag: String, lang: Lang): Boolean =
         tag.equals(lang.tag, ignoreCase = true) || tag.replace('_', '-').equals(lang.tag, ignoreCase = true)
 
-    private fun buildIntent(lang: Lang, continuous: Boolean) =
+    private fun buildIntent(lang: Lang, continuous: Boolean, audio: ParcelFileDescriptor? = null) =
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang.tag)
@@ -270,7 +367,14 @@ class AndroidSpeechEngine(private val context: Context) : SpeechEngine {
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            if (continuous && Build.VERSION.SDK_INT >= 33) {
+            if (audio != null && Build.VERSION.SDK_INT >= 33) {
+                // Feed our own processed audio; the session lasts until the pipe is closed.
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audio)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, MicCapture.SAMPLE_RATE)
+                putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+            } else if (continuous && Build.VERSION.SDK_INT >= 33) {
                 // One long session; each pause in speech produces a segment result.
                 putExtra(
                     RecognizerIntent.EXTRA_SEGMENTED_SESSION,

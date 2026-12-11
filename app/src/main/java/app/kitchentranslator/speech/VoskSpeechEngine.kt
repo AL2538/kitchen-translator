@@ -4,20 +4,26 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import app.kitchentranslator.Lang
+import app.kitchentranslator.audio.MicCapture
+import app.kitchentranslator.audio.MicSettings
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
 import java.util.concurrent.Executors
 
-/** Backup engine. Vosk listens continuously by design, with no session limit. */
+/**
+ * Backup engine. Audio comes from [MicCapture] (so it gets the same noise reduction and
+ * automatic gain), and Vosk listens continuously with no session limit.
+ */
 class VoskSpeechEngine(private val context: Context) : SpeechEngine {
+
+    override var mic = MicSettings()
 
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val models = mutableMapOf<Lang, Model>()
-    private var service: SpeechService? = null
+    private var capture: MicCapture? = null
+    private var recognizer: Recognizer? = null
     private var listener: SpeechListener? = null
     private var generation = 0
     private var lastPartial = ""
@@ -32,19 +38,40 @@ class VoskSpeechEngine(private val context: Context) : SpeechEngine {
             return
         }
         listener.onStatus("Loading ${lang.label} speech model…")
+        val settings = mic.copy(enhanced = true)
         worker.execute {
             try {
                 val m = models.getOrPut(lang) { Model(VoskModelStore.modelDir(context, model).absolutePath) }
-                val rec = Recognizer(m, 16000f)
+                val rec = Recognizer(m, MicCapture.SAMPLE_RATE.toFloat())
                 main.post {
                     if (gen != generation) {
                         rec.close()
                         return@post
                     }
-                    val svc = SpeechService(rec, 16000f)
-                    service = svc
-                    svc.startListening(callbacks(gen))
-                    listener.onStatus("Listening… (${lang.label}, Vosk)")
+                    recognizer = rec
+                    var frames = 0
+                    val cap = MicCapture(
+                        settings,
+                        onFrame = { buf, n ->
+                            // Runs on the capture thread.
+                            synchronized(rec) {
+                                if (rec.acceptWaveForm(buf, n)) {
+                                    val text = parse(rec.result, "text")
+                                    main.post { if (gen == generation) deliverFinal(text) }
+                                } else if (++frames % 5 == 0) {
+                                    val text = parse(rec.partialResult, "partial")
+                                    main.post { if (gen == generation) deliverPartial(text) }
+                                }
+                            }
+                        },
+                        onLevel = { level -> main.post { if (gen == generation) this.listener?.onLevel(level) } },
+                    )
+                    if (cap.start()) {
+                        capture = cap
+                        listener.onStatus("Listening… (${lang.label}, Vosk)")
+                    } else {
+                        listener.onError("Couldn't open the microphone.", true)
+                    }
                 }
             } catch (e: Exception) {
                 main.post {
@@ -54,31 +81,16 @@ class VoskSpeechEngine(private val context: Context) : SpeechEngine {
         }
     }
 
-    private fun callbacks(gen: Int) = object : RecognitionListener {
-        override fun onPartialResult(hypothesis: String?) {
-            if (gen != generation) return
-            val t = parse(hypothesis, "partial")
-            if (t.isNotBlank() && t != lastPartial) {
-                lastPartial = t
-                listener?.onPartial(t)
-            }
+    private fun deliverPartial(text: String) {
+        if (text.isNotBlank() && text != lastPartial) {
+            lastPartial = text
+            listener?.onPartial(text)
         }
+    }
 
-        override fun onResult(hypothesis: String?) {
-            if (gen != generation) return
-            lastPartial = ""
-            val t = parse(hypothesis, "text")
-            if (t.isNotBlank()) listener?.onFinal(t)
-        }
-
-        override fun onFinalResult(hypothesis: String?) = onResult(hypothesis)
-
-        override fun onError(exception: Exception?) {
-            if (gen != generation) return
-            listener?.onError("Vosk error: ${exception?.message}", true)
-        }
-
-        override fun onTimeout() {}
+    private fun deliverFinal(text: String) {
+        lastPartial = ""
+        if (text.isNotBlank()) listener?.onFinal(text)
     }
 
     private fun parse(json: String?, key: String): String =
@@ -86,18 +98,24 @@ class VoskSpeechEngine(private val context: Context) : SpeechEngine {
 
     override fun stop() {
         generation++
+        capture?.stop() // waits for the capture thread, so the recognizer is no longer in use
+        capture = null
+        recognizer?.let { runCatching { it.close() } }
+        recognizer = null
         val p = lastPartial
         lastPartial = ""
         if (p.isNotBlank()) listener?.onFinal(p)
-        service?.let {
-            it.stop()
-            it.shutdown()
-        }
-        service = null
+        listener?.onLevel(0f)
     }
 
     override fun setPaused(paused: Boolean) {
-        service?.setPause(paused)
+        capture?.paused = paused
+        if (paused) {
+            val p = lastPartial
+            lastPartial = ""
+            if (p.isNotBlank()) listener?.onFinal(p)
+            recognizer?.let { rec -> synchronized(rec) { rec.reset() } }
+        }
     }
 
     override fun release() {

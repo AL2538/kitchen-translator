@@ -14,6 +14,9 @@ interface SpeechListener {
 
     /** [fatal] = listening has stopped and the user has to do something. */
     fun onError(message: String, fatal: Boolean)
+
+    /** Microphone input level, 0..1 (for the level meter). May be called often. */
+    fun onLevel(level: Float) {}
 }
 
 /**
@@ -23,6 +26,9 @@ interface SpeechListener {
  * All methods must be called on the main thread.
  */
 interface SpeechEngine {
+    /** Applied on the next [start]. */
+    var mic: app.kitchentranslator.audio.MicSettings
+
     fun start(lang: Lang, listener: SpeechListener)
     fun stop()
 

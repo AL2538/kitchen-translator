@@ -22,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -151,6 +152,49 @@ fun SetupScreen(vm: MainViewModel, micGranted: Boolean, requestMic: () -> Unit, 
             }
         }
 
+        Step("Microphone: pick up soft or distant voices", null) {
+            val m = vm.mic
+            fun set(new: app.kitchentranslator.audio.MicSettings) {
+                vm.updateMic(new)
+                vm.applyMicNow()
+            }
+            Toggle(
+                "Clean up the microphone",
+                "Lets the app process the mic before recognition. Turn off only if recognition gets worse.",
+                m.enhanced,
+            ) { set(m.copy(enhanced = it)) }
+            if (m.enhanced || vm.engineType == EngineType.VOSK) {
+                Toggle("Noise reduction", "Uses the phone's built-in noise and echo cancelling.", m.noiseReduction) {
+                    set(m.copy(noiseReduction = it))
+                }
+                Toggle("Rumble filter", "Removes low hum from hoods, fans, dish machines and coolers.", m.rumbleFilter) {
+                    set(m.copy(rumbleFilter = it))
+                }
+                Toggle("Automatic volume", "Turns quiet or far-away voices up and loud ones down.", m.autoGain) {
+                    set(m.copy(autoGain = it))
+                }
+                Text(
+                    (if (m.autoGain) "Maximum boost" else "Fixed boost") + ": +${m.boostDb.toInt()} dB",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Slider(
+                    value = m.boostDb,
+                    onValueChange = { vm.updateMic(m.copy(boostDb = it)) },
+                    onValueChangeFinished = vm::applyMicNow,
+                    valueRange = 0f..36f,
+                    steps = 11,
+                )
+                Text(
+                    "Higher = hears quieter and farther voices, but also more background noise. Watch the green bar on the Talk screen: it should jump when someone speaks.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Text(
+                "Tip: the main microphone is on the bottom edge of the Pixel. Point that end toward whoever is talking.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
         Step("Text size", null) {
             Slider(value = vm.textScale, onValueChange = vm::updateTextScale, valueRange = 0.8f..1.8f, steps = 4)
         }
@@ -173,5 +217,16 @@ private fun Step(title: String, status: String?, content: @Composable () -> Unit
             if (status != null) Text(status, color = MaterialTheme.colorScheme.primary)
             content()
         }
+    }
+}
+
+@Composable
+private fun Toggle(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.SemiBold)
+            Text(detail, style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
     }
 }

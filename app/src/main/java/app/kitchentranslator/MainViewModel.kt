@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.kitchentranslator.audio.MicSettings
 import app.kitchentranslator.speech.AndroidSpeechEngine
 import app.kitchentranslator.speech.EngineType
 import app.kitchentranslator.speech.SpeechEngine
@@ -41,6 +42,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var textScale by mutableStateOf(prefs.getFloat("textScale", 1f))
         private set
+    var mic by mutableStateOf(
+        MicSettings(
+            enhanced = prefs.getBoolean("micEnhanced", true),
+            noiseReduction = prefs.getBoolean("micNoise", true),
+            rumbleFilter = prefs.getBoolean("micRumble", true),
+            autoGain = prefs.getBoolean("micAgc", true),
+            boostDb = prefs.getFloat("micBoost", 24f),
+        )
+    )
+        private set
+
+    /** Live microphone level 0..1 for the meter. */
+    var micLevel by mutableStateOf(0f)
+        private set
 
     // ---- Conversation state ----
     var listeningLang by mutableStateOf<Lang?>(null)
@@ -72,7 +87,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val pixelEngine = AndroidSpeechEngine(app)
     private val voskLazy = lazy { VoskSpeechEngine(app) }
     private val voskEngine by voskLazy
-    private val engine: SpeechEngine get() = if (engineType == EngineType.PIXEL) pixelEngine else voskEngine
+    private val engine: SpeechEngine
+        get() = (if (engineType == EngineType.PIXEL) pixelEngine else voskEngine).also { it.mic = mic }
 
     private val partialFlow = MutableStateFlow<Pair<Lang, String>?>(null)
     private var speakingCount = 0
@@ -114,6 +130,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun stopListening() {
         engine.stop()
         listeningLang = null
+        micLevel = 0f
         clearPartial()
         status = "Stopped. Tap a button to listen again."
     }
@@ -140,10 +157,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (listeningLang == lang) status = message
         }
 
+        override fun onLevel(level: Float) {
+            micLevel = if (listeningLang == lang) level else 0f
+        }
+
         override fun onError(message: String, fatal: Boolean) {
             status = message
             if (fatal && listeningLang == lang) {
                 listeningLang = null
+                micLevel = 0f
                 clearPartial()
             }
         }
@@ -203,6 +225,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         autoSpeak = on
         prefs.edit().putBoolean("autoSpeak", on).apply()
         if (!on) speaker.stop()
+    }
+
+    fun updateMic(settings: MicSettings) {
+        if (settings == mic) return
+        mic = settings
+        prefs.edit()
+            .putBoolean("micEnhanced", settings.enhanced)
+            .putBoolean("micNoise", settings.noiseReduction)
+            .putBoolean("micRumble", settings.rumbleFilter)
+            .putBoolean("micAgc", settings.autoGain)
+            .putFloat("micBoost", settings.boostDb)
+            .apply()
+    }
+
+    /** Restart listening so new mic settings take effect (call when the user finishes adjusting). */
+    fun applyMicNow() {
+        val lang = listeningLang ?: return
+        engine.stop()
+        startListening(lang)
     }
 
     fun updateTextScale(scale: Float) {
