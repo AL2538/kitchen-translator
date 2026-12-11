@@ -152,19 +152,43 @@ fun SetupScreen(vm: MainViewModel, micGranted: Boolean, requestMic: () -> Unit, 
             }
         }
 
-        Step("Wait before translating", null) {
+        Step("When to speak the translation", null) {
             Text(
-                "Translate after the speaker has been quiet for %.1f seconds".format(vm.pauseSeconds),
-                fontWeight = FontWeight.SemiBold,
+                "Words and translations always appear on screen right away. This only controls when the phone starts talking.",
+                style = MaterialTheme.typography.bodySmall,
             )
-            Slider(
-                value = vm.pauseSeconds,
-                onValueChange = { vm.updatePauseSeconds((it * 2).let(Math::round) / 2f) },
-                valueRange = 0.5f..6f,
-                steps = 10,
-            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .selectable(selected = !vm.speakOnlyOnStop, onClick = { vm.updateSpeakOnlyOnStop(false) }),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = !vm.speakOnlyOnStop, onClick = { vm.updateSpeakOnlyOnStop(false) })
+                Text("After the speaker pauses for %.1f seconds".format(vm.pauseSeconds), fontWeight = FontWeight.SemiBold)
+            }
+            if (!vm.speakOnlyOnStop) {
+                Slider(
+                    value = vm.pauseSeconds,
+                    onValueChange = { vm.updatePauseSeconds((it * 2).let(Math::round) / 2f) },
+                    valueRange = 0.5f..6f,
+                    steps = 10,
+                )
+                Text(
+                    "Longer = people can stop to think without the phone talking over them. Shorter = faster replies.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .selectable(selected = vm.speakOnlyOnStop, onClick = { vm.updateSpeakOnlyOnStop(true) }),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = vm.speakOnlyOnStop, onClick = { vm.updateSpeakOnlyOnStop(true) })
+                Text("Only after I tap Stop", fontWeight = FontWeight.SemiBold)
+            }
             Text(
-                "Longer = people can stop to think mid-sentence without being cut off; the whole thing is translated and spoken at once. Shorter = faster replies. You still see the words and a live translation on screen while they talk.",
+                "Turn the voice off completely with the 🔊 switch at the top of the Talk screen.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }

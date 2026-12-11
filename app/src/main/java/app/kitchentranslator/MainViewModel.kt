@@ -47,6 +47,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** How long the speaker must stay quiet before their words are translated and spoken. */
     var pauseSeconds by mutableStateOf(prefs.getFloat("pauseSeconds", 2f))
         private set
+
+    /** If true, translations are only spoken after Stop is tapped. */
+    var speakOnlyOnStop by mutableStateOf(prefs.getBoolean("speakOnlyOnStop", false))
+        private set
     var mic by mutableStateOf(
         MicSettings(
             enhanced = prefs.getBoolean("micEnhanced", true),
@@ -121,7 +125,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (listeningLang != null) engine.stop()
-        commitPending()
+        speakQueued()
         startListening(lang)
     }
 
@@ -135,77 +139,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopListening() {
         engine.stop()
-        commitPending()
         listeningLang = null
         micLevel = 0f
         clearPartial()
+        speakQueued()
         status = "Stopped. Tap a button to listen again."
     }
 
     private fun clearPartial() {
-        currentPartial = ""
         partial = ""
         partialTranslation = ""
         partialFlow.value = null
     }
 
-    // Finished phrases are held here until the speaker has been quiet for [pauseSeconds],
-    // then translated (and spoken) together as one entry.
-    private var pendingLang: Lang? = null
-    private var pendingText = ""
-    private var currentPartial = ""
-    private var commitJob: Job? = null
+    // ---- When to speak ----
+    // Text and translations appear immediately. Spoken translations wait in this queue until the
+    // speaker has been quiet for [pauseSeconds] (or until Stop, if [speakOnlyOnStop]).
 
-    private fun showLive() {
-        val lang = pendingLang ?: listeningLang ?: return
-        val text = listOf(pendingText, currentPartial).filter { it.isNotBlank() }.joinToString(" ")
-        partial = text
-        partialFlow.value = if (text.isBlank()) null else lang to text
-        if (text.isBlank()) partialTranslation = ""
-    }
+    private val speechQueue = mutableListOf<Long>() // entry ids, in order
+    private var flushRequested = false
+    private var speakTimer: Job? = null
 
-    private fun scheduleCommit() {
-        commitJob?.cancel()
-        if (pendingText.isBlank()) return
-        commitJob = viewModelScope.launch {
+    private fun restartSpeakTimer() {
+        speakTimer?.cancel()
+        speakTimer = null
+        if (speakOnlyOnStop || speechQueue.isEmpty()) return
+        speakTimer = viewModelScope.launch {
             delay((pauseSeconds * 1000).toLong())
-            commitPending()
+            speakQueued()
         }
     }
 
-    private fun commitPending() {
-        commitJob?.cancel()
-        commitJob = null
-        val lang = pendingLang
-        val text = pendingText.trim()
-        pendingText = ""
-        pendingLang = null
-        if (lang != null && text.isNotBlank()) {
-            // Keep whatever is still being said on screen.
-            val rest = currentPartial
-            addEntry(lang, text)
-            currentPartial = rest
-        }
-        showLive()
+    /** Speak everything waiting in the queue, as soon as its translations are ready. */
+    private fun speakQueued() {
+        speakTimer?.cancel()
+        speakTimer = null
+        if (speechQueue.isEmpty()) return
+        flushRequested = true
+        tryFlush()
+    }
+
+    private fun tryFlush() {
+        if (!flushRequested) return
+        val queued = speechQueue.mapNotNull { id -> entries.firstOrNull { it.id == id } }
+        if (queued.any { it.translation == null }) return // still translating; called again when done
+        flushRequested = false
+        speechQueue.clear()
+        queued.filter { !it.failed }.forEach { speak(it.translation!!, it.from.other) }
     }
 
     private fun listenerFor(lang: Lang) = object : SpeechListener {
         override fun onPartial(text: String) {
-            if (listeningLang != lang || text == currentPartial) return
-            currentPartial = text
-            showLive()
-            scheduleCommit() // still talking: restart the pause timer
+            if (listeningLang != lang || text == partial) return
+            partial = text
+            partialFlow.value = lang to text
+            if (speakTimer != null) restartSpeakTimer() // still talking: wait longer
         }
 
         override fun onFinal(text: String) {
-            if (pendingLang != null && pendingLang != lang) commitPending()
-            pendingLang = lang
-            pendingText = if (pendingText.isBlank()) text else "$pendingText $text"
-            currentPartial = ""
-            if (pauseSeconds <= 0f) commitPending() else {
-                showLive()
-                scheduleCommit()
-            }
+            if (listeningLang == lang) clearPartial()
+            addEntry(lang, text, queueSpeech = true)
+            restartSpeakTimer()
         }
 
         override fun onStatus(message: String) {
@@ -219,37 +213,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         override fun onError(message: String, fatal: Boolean) {
             status = message
             if (fatal && listeningLang == lang) {
-                commitPending()
                 listeningLang = null
                 micLevel = 0f
                 clearPartial()
+                speakQueued()
             }
         }
     }
 
     // ---- Conversation ----
 
-    private fun addEntry(from: Lang, text: String) {
+    private fun addEntry(from: Lang, text: String, queueSpeech: Boolean) {
         val id = nextId++
         entries.add(Entry(id, from, text.replaceFirstChar { it.uppercase() }, null))
+        if (autoSpeak && queueSpeech) speechQueue.add(id)
         viewModelScope.launch {
             val result = runCatching { translator.translate(text, from) }
             val idx = entries.indexOfFirst { it.id == id }
             if (idx < 0) return@launch
             result.onSuccess { translated ->
                 entries[idx] = entries[idx].copy(translation = translated)
-                if (autoSpeak) speak(translated, from.other)
+                if (autoSpeak && !queueSpeech) speak(translated, from.other)
             }.onFailure {
                 entries[idx] = entries[idx].copy(
                     translation = "Translation not available — download the translation pack in Setup.",
                     failed = true,
                 )
             }
+            tryFlush()
         }
     }
 
     fun translateTyped(text: String, from: Lang) {
-        if (text.isNotBlank()) addEntry(from, text.trim())
+        if (text.isNotBlank()) addEntry(from, text.trim(), queueSpeech = false)
     }
 
     /** Speaks text while muting the microphone, so the phone doesn't translate itself. */
@@ -264,7 +260,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopSpeaking() = speaker.stop()
 
-    fun clearConversation() = entries.clear()
+    fun clearConversation() {
+        speechQueue.clear()
+        flushRequested = false
+        entries.clear()
+    }
 
     // ---- Settings ----
 
@@ -280,7 +280,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun updateAutoSpeak(on: Boolean) {
         autoSpeak = on
         prefs.edit().putBoolean("autoSpeak", on).apply()
-        if (!on) speaker.stop()
+        if (!on) {
+            speaker.stop()
+            speechQueue.clear()
+        }
     }
 
     fun updateMic(settings: MicSettings) {
@@ -300,6 +303,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val lang = listeningLang ?: return
         engine.stop()
         startListening(lang)
+    }
+
+    fun updateSpeakOnlyOnStop(on: Boolean) {
+        speakOnlyOnStop = on
+        prefs.edit().putBoolean("speakOnlyOnStop", on).apply()
+        if (!on) restartSpeakTimer() else { speakTimer?.cancel(); speakTimer = null }
     }
 
     fun updatePauseSeconds(seconds: Float) {
