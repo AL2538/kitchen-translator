@@ -17,6 +17,8 @@ import app.kitchentranslator.speech.SpeechListener
 import app.kitchentranslator.speech.VoskModel
 import app.kitchentranslator.speech.VoskModelStore
 import app.kitchentranslator.speech.VoskSpeechEngine
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -41,6 +43,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var autoSpeak by mutableStateOf(prefs.getBoolean("autoSpeak", true))
         private set
     var textScale by mutableStateOf(prefs.getFloat("textScale", 1f))
+        private set
+    /** How long the speaker must stay quiet before their words are translated and spoken. */
+    var pauseSeconds by mutableStateOf(prefs.getFloat("pauseSeconds", 2f))
         private set
     var mic by mutableStateOf(
         MicSettings(
@@ -116,6 +121,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (listeningLang != null) engine.stop()
+        commitPending()
         startListening(lang)
     }
 
@@ -129,6 +135,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopListening() {
         engine.stop()
+        commitPending()
         listeningLang = null
         micLevel = 0f
         clearPartial()
@@ -136,21 +143,69 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun clearPartial() {
+        currentPartial = ""
         partial = ""
         partialTranslation = ""
         partialFlow.value = null
     }
 
+    // Finished phrases are held here until the speaker has been quiet for [pauseSeconds],
+    // then translated (and spoken) together as one entry.
+    private var pendingLang: Lang? = null
+    private var pendingText = ""
+    private var currentPartial = ""
+    private var commitJob: Job? = null
+
+    private fun showLive() {
+        val lang = pendingLang ?: listeningLang ?: return
+        val text = listOf(pendingText, currentPartial).filter { it.isNotBlank() }.joinToString(" ")
+        partial = text
+        partialFlow.value = if (text.isBlank()) null else lang to text
+        if (text.isBlank()) partialTranslation = ""
+    }
+
+    private fun scheduleCommit() {
+        commitJob?.cancel()
+        if (pendingText.isBlank()) return
+        commitJob = viewModelScope.launch {
+            delay((pauseSeconds * 1000).toLong())
+            commitPending()
+        }
+    }
+
+    private fun commitPending() {
+        commitJob?.cancel()
+        commitJob = null
+        val lang = pendingLang
+        val text = pendingText.trim()
+        pendingText = ""
+        pendingLang = null
+        if (lang != null && text.isNotBlank()) {
+            // Keep whatever is still being said on screen.
+            val rest = currentPartial
+            addEntry(lang, text)
+            currentPartial = rest
+        }
+        showLive()
+    }
+
     private fun listenerFor(lang: Lang) = object : SpeechListener {
         override fun onPartial(text: String) {
             if (listeningLang != lang) return
-            partial = text
-            partialFlow.value = lang to text
+            currentPartial = text
+            showLive()
+            scheduleCommit() // still talking: restart the pause timer
         }
 
         override fun onFinal(text: String) {
-            if (listeningLang == lang) clearPartial()
-            addEntry(lang, text)
+            if (pendingLang != null && pendingLang != lang) commitPending()
+            pendingLang = lang
+            pendingText = if (pendingText.isBlank()) text else "$pendingText $text"
+            currentPartial = ""
+            if (pauseSeconds <= 0f) commitPending() else {
+                showLive()
+                scheduleCommit()
+            }
         }
 
         override fun onStatus(message: String) {
@@ -164,6 +219,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         override fun onError(message: String, fatal: Boolean) {
             status = message
             if (fatal && listeningLang == lang) {
+                commitPending()
                 listeningLang = null
                 micLevel = 0f
                 clearPartial()
@@ -244,6 +300,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val lang = listeningLang ?: return
         engine.stop()
         startListening(lang)
+    }
+
+    fun updatePauseSeconds(seconds: Float) {
+        pauseSeconds = seconds
+        prefs.edit().putFloat("pauseSeconds", seconds).apply()
     }
 
     fun updateTextScale(scale: Float) {

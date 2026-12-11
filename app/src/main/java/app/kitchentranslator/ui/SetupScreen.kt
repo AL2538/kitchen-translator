@@ -152,6 +152,23 @@ fun SetupScreen(vm: MainViewModel, micGranted: Boolean, requestMic: () -> Unit, 
             }
         }
 
+        Step("Wait before translating", null) {
+            Text(
+                "Translate after the speaker has been quiet for %.1f seconds".format(vm.pauseSeconds),
+                fontWeight = FontWeight.SemiBold,
+            )
+            Slider(
+                value = vm.pauseSeconds,
+                onValueChange = { vm.updatePauseSeconds((it * 2).let(Math::round) / 2f) },
+                valueRange = 0.5f..6f,
+                steps = 10,
+            )
+            Text(
+                "Longer = people can stop to think mid-sentence without being cut off; the whole thing is translated and spoken at once. Shorter = faster replies. You still see the words and a live translation on screen while they talk.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
         Step("Microphone: pick up soft or distant voices", null) {
             val m = vm.mic
             fun set(new: app.kitchentranslator.audio.MicSettings) {
