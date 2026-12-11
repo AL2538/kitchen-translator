@@ -191,7 +191,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun listenerFor(lang: Lang) = object : SpeechListener {
         override fun onPartial(text: String) {
-            if (listeningLang != lang) return
+            if (listeningLang != lang || text == currentPartial) return
             currentPartial = text
             showLive()
             scheduleCommit() // still talking: restart the pause timer
