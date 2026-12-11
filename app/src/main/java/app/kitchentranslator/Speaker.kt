@@ -10,7 +10,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /** Text-to-speech using the phone's (offline) voices. */
-class Speaker(context: Context, private val onReady: () -> Unit) {
+class Speaker(context: Context, private val onReady: (Boolean) -> Unit) {
     private val main = Handler(Looper.getMainLooper())
     private val doneCallbacks = ConcurrentHashMap<String, () -> Unit>()
     private val ids = AtomicLong()
@@ -21,7 +21,8 @@ class Speaker(context: Context, private val onReady: () -> Unit) {
 
     private val tts: TextToSpeech = TextToSpeech(context.applicationContext) { status ->
         ready = status == TextToSpeech.SUCCESS
-        main.post(onReady)
+        val ok = ready
+        main.post { onReady(ok) }
     }
 
     init {

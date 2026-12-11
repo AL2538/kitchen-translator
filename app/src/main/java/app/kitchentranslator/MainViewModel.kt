@@ -68,7 +68,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     private val translator = TranslationManager()
-    val speaker = Speaker(app) { ttsReady = speakerReadyCheck() }
+    val speaker: Speaker = Speaker(app) { ok -> ttsReady = ok }
     private val pixelEngine = AndroidSpeechEngine(app)
     private val voskLazy = lazy { VoskSpeechEngine(app) }
     private val voskEngine by voskLazy
@@ -91,8 +91,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         refreshSetup()
     }
-
-    private fun speakerReadyCheck() = speaker.ready
 
     // ---- Listening ----
 
